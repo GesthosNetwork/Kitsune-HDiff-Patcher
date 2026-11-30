@@ -57,8 +57,8 @@ internal static class Patch
     private static readonly Regex MULTIPART_ANY_RAR_PART_REGEX =
         new(@"\.part\d+\.rar$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex SEVEN_ZIP_PERCENT_REGEX =
-        new(@"^\s*(\d{1,3})%", RegexOptions.Compiled);
+    private static readonly Regex SEVEN_ZIP_PROGRESS_LINE_REGEX =
+        new(@"^\s*\d{1,3}%\s+(?<current>\d+)\b", RegexOptions.Compiled);
 
     private static bool pending_delete_for_migration = false;
 
@@ -66,7 +66,6 @@ internal static class Patch
     private static readonly List<string> processedArchives = new();
     private static readonly Dictionary<string, List<ArchiveEntry>> archiveEntryCache =
         new(StringComparer.OrdinalIgnoreCase);
-    private static readonly List<FileInfo> pendingHashCleanupArchives = new();
 
     private sealed record ArchiveEntry(string Path, bool IsDirectory);
     private sealed record ArchiveJob(FileInfo Archive, bool IsMultipart, string LogicalName);
@@ -84,7 +83,6 @@ internal static class Patch
             deleteList.Clear();
             processedArchives.Clear();
             archiveEntryCache.Clear();
-            pendingHashCleanupArchives.Clear();
             pending_delete_for_migration = false;
             HasAppliedPatches = false;
 
@@ -188,12 +186,7 @@ internal static class Patch
             if (patch_done && pending_delete_for_migration)
             {
                 Program.SetTitle("Deleting obsolete files...");
-                DeleteFiles(pendingHashCleanupArchives.LastOrDefault());
-
-                foreach (FileInfo archive in pendingHashCleanupArchives)
-                {
-                    PrepareHashFilesForUpdate(archive);
-                }
+                DeleteFiles();
             }
 
             Program.SetTitle("Cleaning temporary files...");
@@ -408,7 +401,9 @@ internal static class Patch
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
 
         foreach (var arg in args)
@@ -457,40 +452,39 @@ internal static class Patch
     {
         private readonly object sync = new();
         private readonly int totalFiles;
-        private int processedFiles;
-        private double? sevenZipPercent;
+        private int processedFiles = -1;
 
         public ArchiveProgressTracker(int totalFiles)
         {
             this.totalFiles = totalFiles;
         }
 
-        public void FileCompleted()
+        public void ReportSevenZipProgress(int? reportedFiles)
         {
+            if (!reportedFiles.HasValue || totalFiles <= 0)
+            {
+                return;
+            }
+
             lock (sync)
             {
-                if (processedFiles < totalFiles)
+                int nextFiles = Math.Clamp(reportedFiles.Value, 0, totalFiles);
+                if (nextFiles <= processedFiles)
                 {
-                    processedFiles++;
+                    return;
                 }
 
-                double percent = sevenZipPercent ?? processedFiles / (double)totalFiles * 100d;
+                processedFiles = nextFiles;
+                double percent = processedFiles / (double)totalFiles * 100d;
                 Logger.ProgressPercent("ARCHIVE", percent, processedFiles, totalFiles);
-            }
-        }
-
-        public void ReportSevenZipPercent(int percent)
-        {
-            lock (sync)
-            {
-                double nextPercent = Math.Clamp(percent, 0, 100);
-                sevenZipPercent = Math.Max(sevenZipPercent ?? 0d, nextPercent);
-                Logger.ProgressPercent("ARCHIVE", sevenZipPercent.Value, processedFiles, totalFiles);
             }
         }
     }
 
-    private static int RunSevenZipProcess(string exe, IEnumerable<string> args, int totalFiles)
+    private static int RunSevenZipProcess(
+        string exe,
+        IEnumerable<string> args,
+        IReadOnlyCollection<ArchiveEntry> archiveEntries)
     {
         var psi = new ProcessStartInfo
         {
@@ -499,7 +493,9 @@ internal static class Patch
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
 
         foreach (var arg in args)
@@ -514,17 +510,21 @@ internal static class Patch
             throw new Exception($"Failed start process: {exe}");
         }
 
+        int totalFiles = archiveEntries.Count(entry => !entry.IsDirectory);
         var progress = new ArchiveProgressTracker(totalFiles);
-        Task fileProgressTask = ReadSevenZipFileOutputAsync(process.StandardOutput, progress);
+
+        Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
         Task<string> errorTask = ReadSevenZipErrorAndProgressAsync(process.StandardError, progress);
         process.WaitForExit();
 
-        Task.WaitAll(fileProgressTask, errorTask);
+        Task.WaitAll(outputTask, errorTask);
+        string output = outputTask.GetAwaiter().GetResult();
         string error = errorTask.GetAwaiter().GetResult();
 
         if (process.ExitCode != 0)
         {
-            string detail = error.Trim();
+            string detail = string.Join(Environment.NewLine,
+                new[] { error.Trim(), output.Trim() }.Where(value => value.Length > 0));
             if (detail.Length > 1200)
             {
                 detail = detail[^1200..];
@@ -541,47 +541,11 @@ internal static class Patch
 
         if (totalFiles > 0)
         {
-            Logger.CompleteProgress("ARCHIVE", totalFiles);
+            Logger.ProgressPercent("ARCHIVE", 100d, totalFiles, totalFiles);
+            Logger.EndProgress();
         }
 
         return process.ExitCode;
-    }
-
-    private static async Task ReadSevenZipFileOutputAsync(
-        StreamReader reader,
-        ArchiveProgressTracker progress)
-    {
-        var buffer = new char[512];
-        var line = new StringBuilder();
-
-        while (true)
-        {
-            int read = await reader.ReadAsync(buffer, 0, buffer.Length);
-            if (read == 0)
-            {
-                break;
-            }
-
-            for (int i = 0; i < read; i++)
-            {
-                char current = buffer[i];
-
-                if (current is '\r' or '\n')
-                {
-                    CountExtractedFile(line.ToString(), progress);
-                    line.Clear();
-                }
-                else if (!char.IsControl(current))
-                {
-                    line.Append(current);
-                }
-            }
-        }
-
-        if (line.Length > 0)
-        {
-            CountExtractedFile(line.ToString(), progress);
-        }
     }
 
     private static async Task<string> ReadSevenZipErrorAndProgressAsync(
@@ -614,6 +578,11 @@ internal static class Patch
                     line.Append(current);
                 }
             }
+
+            if (line.Length > 0)
+            {
+                ProcessSevenZipProgressSnapshot(line.ToString(), progress);
+            }
         }
 
         if (line.Length > 0)
@@ -622,6 +591,20 @@ internal static class Patch
         }
 
         return errorOutput.ToString();
+    }
+
+    private static void ProcessSevenZipProgressSnapshot(
+        string outputLine,
+        ArchiveProgressTracker progress)
+    {
+        Match progressMatch = SEVEN_ZIP_PROGRESS_LINE_REGEX.Match(outputLine.Trim());
+        if (!progressMatch.Success ||
+            !int.TryParse(progressMatch.Groups["current"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int count))
+        {
+            return;
+        }
+
+        progress.ReportSevenZipProgress(count);
     }
 
     private static void ProcessSevenZipErrorLine(
@@ -635,26 +618,14 @@ internal static class Patch
             return;
         }
 
-        Match percentMatch = SEVEN_ZIP_PERCENT_REGEX.Match(trimmed);
-        if (percentMatch.Success &&
-            int.TryParse(percentMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int percent))
+        Match progressMatch = SEVEN_ZIP_PROGRESS_LINE_REGEX.Match(trimmed);
+        if (progressMatch.Success)
         {
-            progress.ReportSevenZipPercent(percent);
+            ProcessSevenZipProgressSnapshot(trimmed, progress);
             return;
         }
 
         errorOutput.AppendLine(trimmed);
-    }
-
-    private static void CountExtractedFile(string outputLine, ArchiveProgressTracker progress)
-    {
-        string trimmed = outputLine.TrimStart();
-        if (!trimmed.StartsWith("+ ", StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        progress.FileCompleted();
     }
 
     private static List<ArchiveEntry> GetArchiveEntries(FileInfo archive)
@@ -746,115 +717,6 @@ internal static class Patch
         return entries;
     }
 
-    private static HashSet<string> GetArchiveHashPaths(FileInfo archive)
-    {
-        var archiveHashPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string archiveKey = Path.GetFullPath(archive.FullName);
-
-        if (!archiveEntryCache.TryGetValue(archiveKey, out List<ArchiveEntry>? entries))
-        {
-            return archiveHashPaths;
-        }
-
-        foreach (ArchiveEntry entry in entries)
-        {
-            if (entry.IsDirectory)
-            {
-                continue;
-            }
-
-            string relativePath = NormalizeArchivePath(entry.Path);
-            if (relativePath.EndsWith(".hash", StringComparison.OrdinalIgnoreCase))
-            {
-                archiveHashPaths.Add(relativePath);
-            }
-        }
-
-        return archiveHashPaths;
-    }
-
-    private static void PrepareHashFilesForUpdate(FileInfo currentArchive)
-    {
-        string archiveKey = Path.GetFullPath(currentArchive.FullName);
-
-        if (!archiveEntryCache.TryGetValue(archiveKey, out List<ArchiveEntry>? currentEntries))
-        {
-            return;
-        }
-
-        string root = Path.GetFullPath(Directory.GetCurrentDirectory());
-        HashSet<string> archiveHashPaths = GetArchiveHashPaths(currentArchive);
-        var affectedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        HashSet<string> currentArchivePaths = currentEntries
-            .Where(entry => !entry.IsDirectory)
-            .Select(entry => NormalizeArchivePath(entry.Path))
-            .Where(path => path.Length > 0)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string hdiffPath in currentArchivePaths
-            .Where(path => path.EndsWith(".hdiff", StringComparison.OrdinalIgnoreCase)))
-        {
-            string sourcePath = hdiffPath[..^".hdiff".Length];
-            AddHdiffTargetDirectory(sourcePath, hdiffPath, sourcePath, currentArchivePaths, affectedDirectories);
-        }
-
-        if (currentArchivePaths.Contains("hdifffiles.txt") && File.Exists("hdifffiles.txt"))
-        {
-            AddHdiffFileTargets(
-                File.ReadAllText("hdifffiles.txt", Encoding.UTF8),
-                currentArchivePaths,
-                affectedDirectories);
-        }
-
-        if (currentArchivePaths.Contains("hdiffmap.json") && File.Exists("hdiffmap.json"))
-        {
-            AddHdiffMapTargets(
-                File.ReadAllText("hdiffmap.json", Encoding.UTF8),
-                currentArchivePaths,
-                affectedDirectories);
-        }
-
-        foreach (string relativeDirectory in affectedDirectories)
-        {
-            string directory = relativeDirectory.Length == 0
-                ? root
-                : Path.GetFullPath(Path.Combine(root, relativeDirectory.Replace('/', Path.DirectorySeparatorChar)));
-
-            if (!Directory.Exists(directory))
-            {
-                continue;
-            }
-
-            foreach (string hashFile in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
-            {
-                if (!hashFile.EndsWith(".hash", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string relativeHashPath = NormalizeArchivePath(Path.GetRelativePath(root, hashFile));
-                if (archiveHashPaths.Contains(relativeHashPath))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    EnsureWritable(hashFile);
-                    File.Delete(hashFile);
-                    if (File.Exists(hashFile))
-                    {
-                        throw new IOException("The file still exists after deletion.");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    throw new IOException("Unable to remove obsolete hash files for the current HDiff archive.", ex);
-                }
-            }
-        }
-    }
-
     private static string NormalizeArchivePath(string path)
     {
         string normalized = path.Trim().Replace('\\', '/');
@@ -903,97 +765,6 @@ internal static class Patch
             relativePath = string.Empty;
             return false;
         }
-    }
-
-    private static void AddHdiffTargetDirectory(
-        string sourcePath,
-        string patchPath,
-        string targetPath,
-        HashSet<string> archivePaths,
-        HashSet<string> affectedDirectories)
-    {
-        if (!Path.GetExtension(targetPath).Equals(".pck", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        if (!TryResolveWorkingPath(sourcePath, out string sourceFullPath, out _) || !File.Exists(sourceFullPath))
-        {
-            return;
-        }
-
-        bool patchAvailable = false;
-        if (TryResolveWorkingPath(patchPath, out string patchFullPath, out string patchRelativePath))
-        {
-            patchAvailable = File.Exists(patchFullPath) || archivePaths.Contains(patchRelativePath);
-        }
-
-        if (!patchAvailable || !TryResolveWorkingPath(targetPath, out string targetFullPath, out _))
-        {
-            return;
-        }
-
-        string targetDirectory = Path.GetDirectoryName(targetFullPath) ?? Directory.GetCurrentDirectory();
-        string root = Path.GetFullPath(Directory.GetCurrentDirectory());
-        string relativeDirectory = Path.GetRelativePath(root, targetDirectory);
-        affectedDirectories.Add(relativeDirectory == "." ? string.Empty : NormalizeArchivePath(relativeDirectory));
-    }
-
-    private static void AddHdiffFileTargets(
-        string content,
-        HashSet<string> archivePaths,
-        HashSet<string> affectedDirectories)
-    {
-        string normalizedContent = content.TrimStart('\uFEFF')
-            .Replace("{\"remoteName\": \"", string.Empty)
-            .Replace("\"}", string.Empty)
-            .Replace('/', '\\');
-
-        foreach (string target in normalizedContent.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Trim())
-            .Where(line => line.Length > 0))
-        {
-            AddHdiffTargetDirectory(target, target + ".hdiff", target, archivePaths, affectedDirectories);
-        }
-    }
-
-    private static void AddHdiffMapTargets(
-        string content,
-        HashSet<string> archivePaths,
-        HashSet<string> affectedDirectories)
-    {
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(content.TrimStart('\uFEFF'));
-            if (!document.RootElement.TryGetProperty("diff_map", out JsonElement diffMap) ||
-                diffMap.ValueKind != JsonValueKind.Array)
-            {
-                return;
-            }
-
-            foreach (JsonElement entry in diffMap.EnumerateArray())
-            {
-                string? source = entry.TryGetProperty("source_file_name", out JsonElement sourceElement)
-                    ? sourceElement.GetString()
-                    : null;
-                string? patch = entry.TryGetProperty("patch_file_name", out JsonElement patchElement)
-                    ? patchElement.GetString()
-                    : null;
-                string? target = entry.TryGetProperty("target_file_name", out JsonElement targetElement)
-                    ? targetElement.GetString()
-                    : null;
-
-                if (string.IsNullOrWhiteSpace(source) ||
-                    string.IsNullOrWhiteSpace(patch) ||
-                    string.IsNullOrWhiteSpace(target))
-                {
-                    continue;
-                }
-
-                AddHdiffTargetDirectory(source, patch, target, archivePaths, affectedDirectories);
-            }
-        }
-        catch {}
     }
 
     private static string? TryReadArchiveTextEntry(FileInfo archive, string entryPath)
@@ -1062,7 +833,7 @@ internal static class Patch
         }
     }
 
-    private static void DeleteFiles(FileInfo? currentArchive = null)
+    private static void DeleteFiles()
     {
         Program.SetTitle("Deleting obsolete files...");
 
@@ -1078,10 +849,6 @@ internal static class Patch
             .Select(line => line.Trim())
             .Where(line => !string.IsNullOrWhiteSpace(line))
             .ToList();
-        HashSet<string> archiveHashPaths = currentArchive != null
-            ? GetArchiveHashPaths(currentArchive)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
         int total = entries.Count;
         int processed = 0;
         int deleted = 0;
@@ -1097,18 +864,6 @@ internal static class Patch
         {
             try
             {
-                string normalizedHashPath = NormalizeArchivePath(raw);
-                if (TryResolveWorkingPath(raw, out _, out string resolvedHashPath))
-                {
-                    normalizedHashPath = resolvedHashPath;
-                }
-
-                if (normalizedHashPath.EndsWith(".hash", StringComparison.OrdinalIgnoreCase) &&
-                    archiveHashPaths.Contains(normalizedHashPath))
-                {
-                    continue;
-                }
-
                 deleteList.Add(NormalizePathText(raw));
 
                 string target = raw;
@@ -1585,15 +1340,14 @@ internal static class Patch
     private static void ExtractArchiveWith7z(FileInfo archive)
     {
         string sevenZip = SEVEN_ZIP_PATH ?? throw new InvalidOperationException("7z.exe not loaded.");
-        int totalFiles = GetArchiveEntries(archive).Count(entry => !entry.IsDirectory);
+        List<ArchiveEntry> archiveEntries = GetArchiveEntries(archive);
 
-        int code = RunSevenZipProcess(
-            sevenZip,
+        int code = RunSevenZipProcess(sevenZip,
             new[]
             {
-                "x", archive.FullName, "-o.", "-y", "-bb1", "-bso1", "-bsp2"
+                "x", archive.FullName, "-o.", "-y", "-bsp2", "-sccUTF-8"
             },
-            totalFiles);
+            archiveEntries);
 
         if (code != 0)
         {
@@ -1897,13 +1651,11 @@ internal static class Patch
             }
 
             pending_delete_for_migration = true;
-            pendingHashCleanupArchives.Add(archiveFile);
         }
         else
         {
             Program.SetTitle("Deleting obsolete files...");
-            DeleteFiles(archiveFile);
-            PrepareHashFilesForUpdate(archiveFile);
+            DeleteFiles();
         }
 
         Program.SetTitle("Applying patch...");

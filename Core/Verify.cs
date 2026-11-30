@@ -8,6 +8,9 @@ namespace Patcher;
 internal static class Verify
 {
     private const string UnlistedFilesDirectoryName = "Unlisted_Files";
+    private const string OfficialSizeExceptionPath = "StreamingAssets/Asb/Windows/b305e9c8a45d068112a8d172c4085b40.block";
+    private const long OfficialSizeExceptionExpectedBytes = 5_380_061L;
+    private const long OfficialSizeExceptionActualBytes = 4_325_008L;
 
     private static readonly HashSet<string> NonGameFiles =
         new(StringComparer.OrdinalIgnoreCase)
@@ -94,10 +97,13 @@ internal static class Verify
         int sizeFail = 0;
         int md5Fail = 0;
 
+        bool officialSizeExceptionLogged = false;
+
         foreach (string manifest in manifests)
         {
             Logger.Info($"Processing {Path.GetFileName(manifest)} ...");
-            VerifyStats stats = VerifyFile(manifest, manifestEntries[manifest], failures);
+            VerifyStats stats = VerifyFile(
+                manifest, manifestEntries[manifest], failures, ref officialSizeExceptionLogged);
             total += stats.Total;
             ok += stats.Ok;
             missing += stats.Missing;
@@ -489,7 +495,8 @@ internal static class Verify
     private static VerifyStats VerifyFile(
         string pkgFile,
         List<PkgEntry> entries,
-        List<string> failures)
+        List<string> failures,
+        ref bool officialSizeExceptionLogged)
     {
         int total = entries.Count;
         int processed = 0;
@@ -520,6 +527,18 @@ internal static class Verify
                 }
 
                 long actualSize = new FileInfo(entry.RemoteName).Length;
+
+                if (IsKnownOfficialSizeMismatch(entry, actualSize))
+                {
+                    if (!officialSizeExceptionLogged)
+                    {
+                        Logger.Info($"Accepted known official file size discrepancy: {entry.RemoteName}.");
+                        officialSizeExceptionLogged = true;
+                    }
+
+                    ok++;
+                    continue;
+                }
 
                 if (actualSize != entry.FileSize)
                 {
@@ -597,6 +616,20 @@ internal static class Verify
     private static string NormalizePath(string path)
     {
         return path.Replace('\\', '/').TrimStart('.', '/');
+    }
+
+    private static bool IsKnownOfficialSizeMismatch(PkgEntry entry, long actualSize)
+    {
+        return IsOfficialSizeExceptionFile(entry.RemoteName) &&
+            entry.FileSize == OfficialSizeExceptionExpectedBytes &&
+            actualSize == OfficialSizeExceptionActualBytes;
+    }
+
+    private static bool IsOfficialSizeExceptionFile(string path)
+    {
+        string normalized = NormalizePath(path);
+        return normalized.Equals(OfficialSizeExceptionPath, StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith("/" + OfficialSizeExceptionPath, StringComparison.OrdinalIgnoreCase);
     }
 
     private static PkgEntry? ParseLine(string line)

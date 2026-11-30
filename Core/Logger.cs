@@ -77,7 +77,7 @@ internal static class Logger
 
             string currentText = current.ToString("N0", CultureInfo.InvariantCulture);
             string totalText = total.ToString("N0", CultureInfo.InvariantCulture);
-            string percentText = percent.ToString("0.0", CultureInfo.InvariantCulture).PadLeft(5);
+            string percentText = percent.ToString("0.00", CultureInfo.InvariantCulture).PadLeft(5);
             Console.Write($"] {percentText}% ({currentText}/{totalText})");
 
             ClearRemainder(line.Length);
@@ -141,7 +141,7 @@ internal static class Logger
 
         string currentText = current.ToString("N0", CultureInfo.InvariantCulture);
         string totalText = total.ToString("N0", CultureInfo.InvariantCulture);
-        string percentText = percent.ToString("0.0", CultureInfo.InvariantCulture).PadLeft(5);
+        string percentText = percent.ToString("0.00", CultureInfo.InvariantCulture).PadLeft(5);
         return $"[{category}] [{bar}] {percentText}% ({currentText}/{totalText})";
     }
 
