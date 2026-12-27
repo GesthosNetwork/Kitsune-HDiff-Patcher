@@ -39,8 +39,11 @@ internal static class Program
         {
             "--verify", "-v", "--no-pause"
         };
+        string[] manifestArguments = args
+            .Where(arg => arg.StartsWith("--", StringComparison.Ordinal) && !supportedArguments.Contains(arg))
+            .ToArray();
         string[] unknownArguments = args
-            .Where(arg => !supportedArguments.Contains(arg))
+            .Where(arg => !supportedArguments.Contains(arg) && !manifestArguments.Contains(arg, StringComparer.Ordinal))
             .ToArray();
 
         if (unknownArguments.Length > 0)
@@ -51,6 +54,24 @@ internal static class Program
         }
 
         bool verifyOnly = args.Any(arg => IsArgument(arg, "--verify", "-v"));
+
+        if (manifestArguments.Length > 0 && !verifyOnly)
+        {
+            Console.Error.WriteLine("[ERROR] A manifest selector can only be used together with '--verify'.");
+            Console.Error.WriteLine($"[INFO] Run '{ExecutableFileName} --help' to see available options.");
+            return 2;
+        }
+
+        if (manifestArguments.Length > 1)
+        {
+            Console.Error.WriteLine("[ERROR] Specify only one manifest when using verify-only mode.");
+            Console.Error.WriteLine($"[INFO] Run '{ExecutableFileName} --help' to see available options.");
+            return 2;
+        }
+
+        string? selectedManifest = manifestArguments.Length == 1
+            ? manifestArguments[0][2..]
+            : null;
         bool pauseOnExit = args.Length == 0;
         int result = 1;
 
@@ -67,7 +88,9 @@ internal static class Program
             if (verifyOnly || autoVerifyOnly)
             {
                 Logger.Info("Verify-only mode enabled.");
-                result = Verify.RunAll() ? 0 : 1;
+                result = (selectedManifest is null
+                    ? Verify.RunAll()
+                    : Verify.RunSelected(selectedManifest)) ? 0 : 1;
             }
             else
             {
@@ -126,7 +149,13 @@ internal static class Program
         Options:
           -h, --help      Show this help message and exit.
           -v, --verify    Verify files using supported package manifests without patching.
-              --no-pause  Run the normal patch process without waiting for a key at exit.
+              --<manifest>  Verify only the specified manifest (use its filename).
+              --no-pause  Run without waiting for a key at exit.
+
+        Examples:
+          {ExecutableFileName} --verify
+          {ExecutableFileName} --verify --pkg_version
+          {ExecutableFileName} --verify ""--Audio_English(US)_pkg_version""
 
         Run without options to extract update archives, apply HDiff patches, and verify
         updated files. Verification-only mode is selected automatically when no patch

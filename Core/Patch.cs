@@ -61,6 +61,8 @@ internal static class Patch
         new(@"^\s*\d{1,3}%\s+(?<current>\d+)\b", RegexOptions.Compiled);
 
     private static bool pending_delete_for_migration = false;
+    private static bool audio_migration_attempted = false;
+    private static bool audio_migration_succeeded = true;
 
     private static readonly HashSet<string> deleteList = new(StringComparer.OrdinalIgnoreCase);
     private static readonly List<string> processedArchives = new();
@@ -84,6 +86,8 @@ internal static class Patch
             processedArchives.Clear();
             archiveEntryCache.Clear();
             pending_delete_for_migration = false;
+            audio_migration_attempted = false;
+            audio_migration_succeeded = true;
             HasAppliedPatches = false;
 
             Program.SetTitle("Detecting game folder...");
@@ -183,10 +187,14 @@ internal static class Patch
                 patch_done |= ApplyHDiff();
             }
 
-            if (patch_done && pending_delete_for_migration)
+            if (patch_done && pending_delete_for_migration && audio_migration_succeeded)
             {
                 Program.SetTitle("Deleting obsolete files...");
                 DeleteFiles();
+            }
+            else if (pending_delete_for_migration && !audio_migration_succeeded)
+            {
+                Logger.Warning("Obsolete-file cleanup was skipped because audio migration did not complete; the remaining source files were preserved.");
             }
 
             Program.SetTitle("Cleaning temporary files...");
@@ -833,39 +841,19 @@ internal static class Patch
         }
     }
 
-    private static void DeleteFiles()
+    private static void DeleteFiles(bool defer = false)
     {
         Program.SetTitle("Deleting obsolete files...");
 
         string delete_txt = "deletefiles.txt";
-        if (!File.Exists(delete_txt))
+        if (File.Exists(delete_txt))
         {
-            return;
-        }
+            ReplaceTextInFile(delete_txt);
 
-        ReplaceTextInFile(delete_txt);
-
-        List<string> entries = File.ReadAllLines(delete_txt, Encoding.UTF8)
-            .Select(line => line.Trim())
-            .Where(line => !string.IsNullOrWhiteSpace(line))
-            .ToList();
-        int total = entries.Count;
-        int processed = 0;
-        int deleted = 0;
-        int notFound = 0;
-        var failures = new List<string>();
-
-        if (total > 0)
-        {
-            Logger.Progress("DELETE", 0, total);
-        }
-
-        foreach (string raw in entries)
-        {
-            try
+            foreach (string raw in File.ReadAllLines(delete_txt, Encoding.UTF8)
+                .Select(line => line.Trim())
+                .Where(line => !string.IsNullOrWhiteSpace(line)))
             {
-                deleteList.Add(NormalizePathText(raw));
-
                 string target = raw;
                 try
                 {
@@ -873,6 +861,41 @@ internal static class Patch
                 }
                 catch {}
 
+                deleteList.Add(target);
+            }
+
+            try
+            {
+                File.Delete(delete_txt);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to delete {delete_txt}: {ex.Message}");
+            }
+        }
+
+        if (defer || deleteList.Count == 0)
+        {
+            return;
+        }
+
+        List<string> targets = deleteList
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        deleteList.Clear();
+
+        int total = targets.Count;
+        int processed = 0;
+        int deleted = 0;
+        int notFound = 0;
+        var failures = new List<string>();
+
+        Logger.Progress("DELETE", 0, total);
+
+        foreach (string target in targets)
+        {
+            try
+            {
                 SetFileTitle("Deleting", target);
 
                 if (!File.Exists(target) && !Directory.Exists(target))
@@ -896,37 +919,21 @@ internal static class Patch
             }
             catch (Exception ex)
             {
-                failures.Add($"Failed to delete '{raw}': {ex.Message}");
+                failures.Add($"Failed to delete '{target}': {ex.Message}");
             }
             finally
             {
                 processed++;
-                if (total > 0)
-                {
-                    Logger.Progress("DELETE", processed, total);
-                }
+                Logger.Progress("DELETE", processed, total);
             }
         }
 
-        if (total > 0)
-        {
-            Logger.CompleteProgress("DELETE", total);
-        }
-
+        Logger.CompleteProgress("DELETE", total);
         Logger.Info($"Obsolete-file processing completed. Deleted: {deleted}; Not found: {notFound}; Failed: {failures.Count}.");
 
         foreach (string failure in failures)
         {
             Logger.Warning(failure);
-        }
-
-        try
-        {
-            File.Delete(delete_txt);
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"Failed to delete {delete_txt}: {ex.Message}");
         }
     }
 
@@ -1550,13 +1557,24 @@ internal static class Patch
 
         if (!Directory.Exists(oldPath))
         {
+            Logger.Info("Legacy audio directory not found; migration is not required.");
+            return true;
+        }
+
+        string[] audioFiles;
+        try
+        {
+            audioFiles = Directory.GetFiles(oldPath, "*", SearchOption.AllDirectories);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Unable to enumerate legacy audio files: {ex.Message}");
             return false;
         }
 
         Directory.CreateDirectory(newPath);
         Logger.Info("Migrating audio files...");
 
-        string[] audioFiles = Directory.GetFiles(oldPath, "*", SearchOption.AllDirectories);
         int migrated = 0;
         int failed = 0;
         int processed = 0;
@@ -1566,7 +1584,7 @@ internal static class Patch
             Logger.Progress("MIGRATE", 0, audioFiles.Length);
         }
 
-        foreach (var file in audioFiles)
+        foreach (string file in audioFiles)
         {
             try
             {
@@ -1606,16 +1624,21 @@ internal static class Patch
         }
 
         Logger.Info($"Audio migration completed. Migrated: {migrated}; Failed: {failed}.");
+
         if (failed > 0)
         {
-            Logger.Warning($"{failed} audio file(s) could not be migrated.");
+            Logger.Warning($"{failed} audio file(s) could not be migrated. The legacy audio directory was preserved.");
+            return false;
         }
 
         try
         {
             Directory.Delete(oldPath, true);
         }
-        catch {}
+        catch (Exception ex)
+        {
+            Logger.Warning($"Unable to remove the legacy audio directory: {ex.Message}");
+        }
 
         return true;
     }
@@ -1627,7 +1650,11 @@ internal static class Patch
 
         bool needsMigration = false;
 
-        if (SupportsAudioMigration(gameFolder) && versions.From != null && versions.To != null)
+        if (!audio_migration_attempted &&
+            IsGameArchiveName(archiveName) &&
+            SupportsAudioMigration(gameFolder) &&
+            versions.From != null &&
+            versions.To != null)
         {
             try
             {
@@ -1644,17 +1671,23 @@ internal static class Patch
 
         if (needsMigration)
         {
-            bool migrated = MigrateAudioIfNeeded(gameFolder, versions.From, versions.To);
-            if (!migrated)
+            audio_migration_attempted = true;
+            audio_migration_succeeded = MigrateAudioIfNeeded(gameFolder, versions.From, versions.To);
+
+            if (!audio_migration_succeeded)
             {
-                Logger.Warning("Migration indicated but did not complete; continuing to apply hdiff may fail.");
+                Logger.Warning("Audio migration indicated but did not complete; obsolete-file cleanup will be skipped to preserve remaining source files.");
             }
 
             pending_delete_for_migration = true;
         }
+
+        if (pending_delete_for_migration)
+        {
+            DeleteFiles(defer: true);
+        }
         else
         {
-            Program.SetTitle("Deleting obsolete files...");
             DeleteFiles();
         }
 
@@ -1733,6 +1766,70 @@ internal static class Patch
         }
     }
 
+    public static bool CleanupVerificationCaches()
+    {
+        string root = Directory.GetCurrentDirectory();
+        string[] cacheDirectoryNames = ["SDKCaches", "webCaches"];
+        var cacheDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool success = true;
+
+        foreach (string directoryName in cacheDirectoryNames)
+        {
+            string path = Path.Combine(root, directoryName);
+            if (Directory.Exists(path))
+            {
+                cacheDirectories.Add(path);
+            }
+        }
+
+        var gameFolders = GAME_FOLDERS
+            .Select(name => new DirectoryInfo(Path.Combine(root, name)))
+            .Where(directory => directory.Exists)
+            .ToList();
+
+        var currentDirectory = new DirectoryInfo(root);
+        if (GAME_FOLDERS.Contains(currentDirectory.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            gameFolders.Add(currentDirectory);
+        }
+
+        foreach (DirectoryInfo gameFolder in gameFolders)
+        {
+            try
+            {
+                foreach (string directory in Directory.GetDirectories(
+                    gameFolder.FullName, "*", SearchOption.AllDirectories))
+                {
+                    if (cacheDirectoryNames.Contains(
+                        Path.GetFileName(directory), StringComparer.OrdinalIgnoreCase))
+                    {
+                        cacheDirectories.Add(directory);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"Failed to scan verification cache directories in {gameFolder.FullName}: {ex.Message}");
+                success = false;
+            }
+        }
+
+        foreach (string directory in cacheDirectories.OrderByDescending(path => path.Length))
+        {
+            if (!TryDeleteDirectory(directory, "verification cache directory"))
+            {
+                success = false;
+            }
+        }
+
+        if (!success)
+        {
+            Logger.Error("Verification cache cleanup did not complete successfully.");
+        }
+
+        return success;
+    }
+
     private static bool CleanupAuxFiles(DirectoryInfo gameFolder)
     {
         string root = Directory.GetCurrentDirectory();
@@ -1807,7 +1904,7 @@ internal static class Patch
 
         string[] targets =
         [
-            "Logs", "Log", "SDKCaches", "webCaches", "blob_storage", "ldiff", "launcherDownload", "kr_game_cache",
+            "Logs", "Log", "blob_storage", "ldiff", "launcherDownload", "kr_game_cache",
             "Rp", "Links", ".quality", "quality", "CrashSightLog", "pipe_client", "TQM64", "wesight"
         ];
 

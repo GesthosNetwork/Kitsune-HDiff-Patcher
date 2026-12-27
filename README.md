@@ -93,9 +93,19 @@ A lightweight file update tool powered by binary diff technology, featuring file
 
 | Command | Description |
 |---|---|
-| `Kitsune.exe --verify` or `-v` | Verify files only; do not apply patches. |
+| `Kitsune.exe --verify` or `-v` | Verify all supported manifests without applying patches. |
+| `Kitsune.exe --verify --<manifest>` | Verify only the specified manifest. |
 | `Kitsune.exe --no-pause` | Apply updates without waiting for a key at exit. |
 | `Kitsune.exe --help` or `-h` | Display available options and usage information. |
+
+Examples:
+
+```
+Kitsune.exe --verify --pkg_version
+Kitsune.exe --verify "--Audio_English(US)_pkg_version"
+```
+
+When verifying a single manifest, Kitsune does not scan or remove unlisted files. Run `--verify` without a manifest selector to verify all manifests and perform the full unlisted-file check.
 
 With no arguments, Kitsune extracts update archives in the current directory, applies available HDiff patches, and verifies the updated files. If no patch inputs are found but a supported package manifest is present, it automatically runs file verification only.
 

@@ -43,7 +43,12 @@ internal static class Verify
             return true;
         }
 
-        return RunManifests(manifests);
+        if (!PrepareVerification())
+        {
+            return false;
+        }
+
+        return RunManifests(manifests, true);
     }
 
     public static bool HasSupportedManifests()
@@ -62,17 +67,80 @@ internal static class Verify
             return false;
         }
 
-        return RunManifests(manifests);
+        if (!PrepareVerification())
+        {
+            return false;
+        }
+
+        return RunManifests(manifests, true);
     }
 
-    private static bool RunManifests(List<string> manifests)
+    public static bool RunSelected(string manifestName)
+    {
+        if (string.IsNullOrWhiteSpace(manifestName) ||
+            manifestName.IndexOfAny(['/', '\\']) >= 0)
+        {
+            Program.SetTitle("Verification failed");
+            Logger.Error("Invalid manifest selector. Specify a manifest filename without a directory path.");
+            return false;
+        }
+
+        List<string> manifests = DiscoverManifests();
+        string selector = manifestName.Trim();
+        string? selectedManifest = manifests.FirstOrDefault(manifest =>
+            string.Equals(Path.GetFileName(manifest), selector, StringComparison.OrdinalIgnoreCase));
+
+        if (selectedManifest is null &&
+            !selector.Equals("pkg_version", StringComparison.OrdinalIgnoreCase) &&
+            !selector.EndsWith("_pkg_version", StringComparison.OrdinalIgnoreCase))
+        {
+            string expandedSelector = selector + "_pkg_version";
+            selectedManifest = manifests.FirstOrDefault(manifest =>
+                string.Equals(Path.GetFileName(manifest), expandedSelector, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (selectedManifest is null)
+        {
+            Program.SetTitle("Verification failed");
+            Logger.Error($"Package manifest '{selector}' was not found in the current directory.");
+
+            if (manifests.Count > 0)
+            {
+                Logger.Info($"Available manifests: {string.Join(", ", manifests.Select(Path.GetFileName))}");
+            }
+
+            return false;
+        }
+
+        if (!PrepareVerification())
+        {
+            return false;
+        }
+
+        return RunManifests([selectedManifest], false);
+    }
+
+    private static bool PrepareVerification()
+    {
+        if (Patch.CleanupVerificationCaches())
+        {
+            return true;
+        }
+
+        Program.SetTitle("Verification cleanup failed");
+        Logger.Error("Verification was not started because SDKCaches/webCaches cleanup failed.");
+        return false;
+    }
+
+    private static bool RunManifests(List<string> manifests, bool allowUnlistedCleanup)
     {
         Program.SetTitle("Verifying files...");
 
         var failures = new List<string>();
         var expectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var allExistingManifests = DiscoverManifests().ToHashSet(StringComparer.OrdinalIgnoreCase);
-        bool fullManifestCoverage = allExistingManifests.Count > 0 && allExistingManifests.SetEquals(manifests);
+        bool fullManifestCoverage = allowUnlistedCleanup &&
+            allExistingManifests.Count > 0 && allExistingManifests.SetEquals(manifests);
         var manifestEntries = new Dictionary<string, List<PkgEntry>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (string manifest in manifests)
@@ -143,10 +211,12 @@ internal static class Verify
             failures.Count == 0;
         bool unlistedCleanupOk = true;
 
-        if (fullyVerified && unlistedMoveOk)
+        if (fullManifestCoverage && fullyVerified && unlistedMoveOk)
         {
             unlistedCleanupOk = DeleteUnlistedFilesDirectory();
         }
+
+        RemoveAllEmptyDirectories();
 
         if (failures.Count > 0)
         {
@@ -344,6 +414,67 @@ internal static class Verify
         {
             Logger.Error($"Failed to remove {UnlistedFilesDirectoryName}: {ex.Message}");
             return false;
+        }
+    }
+
+    private static void RemoveAllEmptyDirectories()
+    {
+        string root = Path.GetFullPath(Directory.GetCurrentDirectory());
+        var pending = new Stack<string>();
+        var directories = new List<string>();
+
+        try
+        {
+            foreach (string directory in Directory.EnumerateDirectories(root, "*", SearchOption.TopDirectoryOnly))
+            {
+                pending.Push(directory);
+            }
+        }
+        catch {}
+
+        while (pending.Count > 0)
+        {
+            string directory = pending.Pop();
+
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(directory);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                directories.Add(directory);
+
+                foreach (string subdirectory in Directory.EnumerateDirectories(
+                    directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    pending.Push(subdirectory);
+                }
+            }
+            catch {}
+        }
+
+        foreach (string directory in directories.OrderByDescending(path => path.Length))
+        {
+            try
+            {
+                if (!Directory.Exists(directory))
+                {
+                    continue;
+                }
+
+                FileAttributes attributes = File.GetAttributes(directory);
+                if ((attributes & FileAttributes.ReparsePoint) != 0 ||
+                    Directory.EnumerateFileSystemEntries(directory).Any())
+                {
+                    continue;
+                }
+
+                EnsureWritableDirectory(directory);
+                Directory.Delete(directory);
+            }
+            catch {}
         }
     }
 
